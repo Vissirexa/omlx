@@ -268,7 +268,8 @@ class RequestOutput:
     # New tokens generated in this step
     new_token_ids: List[int] = field(default_factory=list)
     new_text: str = ""
-    # Cumulative output
+    # Cumulative output. Only populated on the final output (finished=True);
+    # per-step outputs carry an empty list to avoid an O(n^2) copy per token.
     output_token_ids: List[int] = field(default_factory=list)
     output_text: str = ""
     # Status
