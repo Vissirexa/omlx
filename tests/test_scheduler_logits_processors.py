@@ -909,3 +909,127 @@ class TestRegistryCleanupPaths:
             "wholesale but leaves the registry rows behind; release by model "
             "so nothing survives a reset, recovery, or shutdown. See #1823."
         )
+
+
+class TestHomogeneousRowSamplerElision:
+    """Rows whose sampling params match the BatchGenerator fallback sampler
+    are inserted with a None row sampler so ``GenerationBatch._step`` keeps
+    the vectorized ``fallback_sampler(logprobs)`` path instead of the
+    per-row slice/sample/concatenate loop (docs/perf-analysis F2 stage 1).
+    """
+
+    def _scheduler_with_fallback(self, key):
+        """Bare Scheduler carrying only the attribute under test."""
+        from omlx.scheduler import Scheduler
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler._fallback_sampler_params = key
+        return scheduler
+
+    def _params(self, **overrides):
+        from omlx.request import SamplingParams
+
+        return SamplingParams(**overrides)
+
+    def test_matching_params_elide_row_sampler(self):
+        from omlx.scheduler import Scheduler
+
+        params = self._params(temperature=0.7, top_p=0.9)
+        scheduler = self._scheduler_with_fallback(
+            Scheduler._sampler_param_key(params)
+        )
+        sampler = object()
+
+        assert scheduler._row_sampler_for_insert(sampler, params) is None
+
+    def test_differing_params_keep_row_sampler(self):
+        from omlx.scheduler import Scheduler
+
+        fallback = self._params(temperature=0.7, top_p=0.9)
+        scheduler = self._scheduler_with_fallback(
+            Scheduler._sampler_param_key(fallback)
+        )
+        sampler = object()
+        request_params = self._params(temperature=0.0, top_p=0.9)
+
+        assert (
+            scheduler._row_sampler_for_insert(sampler, request_params) is sampler
+        )
+
+    def test_no_fallback_key_keeps_row_sampler(self):
+        scheduler = self._scheduler_with_fallback(None)
+        sampler = object()
+
+        assert (
+            scheduler._row_sampler_for_insert(sampler, self._params()) is sampler
+        )
+
+    def test_sampler_param_key_ignores_non_sampler_fields(self):
+        """max_tokens/stop/penalties do not shape the sampler callable, so
+        they must not break homogeneity."""
+        from omlx.scheduler import Scheduler
+
+        a = self._params(max_tokens=10, stop=["x"], repetition_penalty=1.2)
+        b = self._params(max_tokens=999, stop=[], repetition_penalty=1.0)
+
+        assert Scheduler._sampler_param_key(a) == Scheduler._sampler_param_key(b)
+
+    def test_realign_restores_sampler_after_remove_then_extend(self):
+        """Mirror of test_processor_lands_on_its_own_row_after_remove_then_extend
+        for samplers: mlx-lm's ``filter`` reindexes ``samplers`` only when
+        ``any(self.samplers)`` — with all-None rows (the new steady state)
+        the stale list survives removal, and a later per-row sampler joins
+        behind its own index. The per-step realign chokepoint must rebuild
+        the row from the uid registry.
+        """
+        import omlx.scheduler as scheduler_mod
+        from omlx.scheduler import (
+            _omlx_realign_generation_batch_rows,
+            _register_uid_rows,
+            _unregister_uid_rows_for_model,
+        )
+
+        model = object()
+        try:
+            # Request A: homogeneous row (None sampler) that finishes.
+            survivor = _bare_generation_batch(uid=0, logits_processors=[[]])
+            survivor.model = model
+            survivor.samplers = [None]
+            _register_uid_rows(model, [0], [None], [[]])
+            survivor.filter([])
+
+            # Request B: heterogeneous row with its own sampler.
+            def row_sampler(x):
+                return x
+
+            joiner = _bare_generation_batch(
+                uid=1, logits_processors=[[]]
+            )
+            joiner.model = model
+            joiner.samplers = [row_sampler]
+            _register_uid_rows(model, [1], [row_sampler], [[]])
+            survivor.extend(joiner)
+
+            _omlx_realign_generation_batch_rows(survivor)
+
+            assert survivor.uids == [1]
+            assert survivor.samplers == [row_sampler]
+            assert survivor.logits_processors == [[]]
+        finally:
+            _unregister_uid_rows_for_model(model)
+
+    def test_scheduler_source_elides_row_sampler_at_insert(self):
+        """Source-level guard: both insert sites must route the row sampler
+        through _row_sampler_for_insert (and register the same value)."""
+        from pathlib import Path
+
+        scheduler_src = (
+            Path(__file__).resolve().parents[1] / "omlx" / "scheduler.py"
+        ).read_text()
+        assert scheduler_src.count("self._row_sampler_for_insert(") >= 2, (
+            "Both BatchGenerator.insert call sites must decide the row "
+            "sampler via _row_sampler_for_insert so homogeneous batches "
+            "stay on the vectorized sampling path."
+        )
+        assert scheduler_src.count("samplers=[row_sampler]") == 2
+        assert scheduler_src.count("[row_sampler], [per_row_lps]") == 2

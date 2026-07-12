@@ -1726,6 +1726,9 @@ class Scheduler:
         # BatchGenerator - the actual batching engine
         self.batch_generator: BatchGenerator | None = None
         self._current_sampler_params: tuple | None = None
+        # Sampling-param key of the current BatchGenerator's fallback sampler;
+        # refreshed by _create_batch_generator (see _row_sampler_for_insert).
+        self._fallback_sampler_params: tuple | None = None
         # Boundary cache snapshots for stateful non-sliceable caches (e.g., ArraysCache).
         # request_id -> {token_count -> snapshot_cache_or_None}
         # Multiple snapshots per request to support per-block ArraysCache state storage.
@@ -2550,6 +2553,40 @@ class Scheduler:
             tokens.extend(self._output_parser_factory.stop_token_ids)
         return tokens
 
+    @staticmethod
+    def _sampler_param_key(sampling_params: SamplingParams) -> tuple:
+        """Parameters that fully determine a sampler built by omlx_make_sampler.
+
+        Two requests with equal keys produce behaviorally identical samplers
+        (xtc_special_tokens is scheduler-level, so it is shared by all rows).
+        """
+        return (
+            sampling_params.temperature,
+            sampling_params.top_p,
+            sampling_params.min_p,
+            sampling_params.top_k,
+            sampling_params.xtc_probability,
+            sampling_params.xtc_threshold,
+        )
+
+    def _row_sampler_for_insert(
+        self, sampler: Any, sampling_params: SamplingParams
+    ) -> Any:
+        """Return the per-row sampler to pass to BatchGenerator.insert().
+
+        None when the row can run on the BatchGenerator's fallback sampler
+        (same sampling params as the generator was created with). Rows with a
+        None sampler let mlx-lm's GenerationBatch._step keep the vectorized
+        ``fallback_sampler(logprobs)`` path — one sampling op for the whole
+        batch — instead of the per-row slice/sample/concatenate loop that any
+        single per-row sampler forces on every decode step.
+        """
+        if self._fallback_sampler_params is None:
+            return sampler
+        if self._sampler_param_key(sampling_params) == self._fallback_sampler_params:
+            return None
+        return sampler
+
     def _create_batch_generator(
         self, sampling_params: SamplingParams
     ) -> BatchGenerator:
@@ -2607,6 +2644,11 @@ class Scheduler:
             prefill_step_size=self.config.prefill_step_size,
             stream=self._stream,
         )
+
+        # Rows whose sampling params match this fallback sampler are inserted
+        # with a None row sampler so decode stays on the vectorized sampling
+        # path (see _row_sampler_for_insert).
+        self._fallback_sampler_params = self._sampler_param_key(sampling_params)
 
         return bg
 
@@ -4212,17 +4254,20 @@ class Scheduler:
             mx.random.seed(request.sampling_params.seed)
 
         per_row_lps = state.per_row_lps if state.per_row_lps is not None else []
+        row_sampler = self._row_sampler_for_insert(
+            state.sampler, request.sampling_params
+        )
         uids = self.batch_generator.insert(
             [state.last_token],
             max_tokens=[request.sampling_params.max_tokens],
             caches=[state.cache] if state.cache else None,
             all_tokens=[_batch_generator_all_tokens(request)],
-            samplers=[state.sampler],
+            samplers=[row_sampler],
             logits_processors=[per_row_lps],
             state_machines=[state.sm],
         )
         if uids:
-            _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
+            _register_uid_rows(self.model, uids, [row_sampler], [per_row_lps])
             uid = uids[0]
             self.request_id_to_uid[request.request_id] = uid
             self.uid_to_request_id[uid] = request.request_id
@@ -8669,17 +8714,20 @@ class Scheduler:
             # See vllm-mlx-patched commit 8d4052b for the same root cause
             # in a sibling project, and #934 for the user-visible symptom.
             per_row_lps = list(logits_processors) if logits_processors else []
+            row_sampler = self._row_sampler_for_insert(
+                sampler, request.sampling_params
+            )
             uids = self.batch_generator.insert(
                 [tokens_to_process],
                 max_tokens=[request.sampling_params.max_tokens],
                 caches=[cache_to_use] if cache_to_use else None,
                 all_tokens=[_batch_generator_all_tokens(request)],
-                samplers=[sampler],
+                samplers=[row_sampler],
                 logits_processors=[per_row_lps],
                 state_machines=[sm],
             )
             if uids:
-                _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
+                _register_uid_rows(self.model, uids, [row_sampler], [per_row_lps])
                 uid = uids[0]
                 self.request_id_to_uid[request.request_id] = uid
                 self.uid_to_request_id[uid] = request.request_id
