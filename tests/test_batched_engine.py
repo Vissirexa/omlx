@@ -807,3 +807,180 @@ class TestApplyChatTemplatePartialMode:
         # continue_final_message=True (not add_generation_prompt=True).
         assert count_kwargs["continue_final_message"] is True
         assert count_kwargs["add_generation_prompt"] is False
+
+
+class _RecordingTokenizer:
+    """Tokenizer stub that counts template renders and encodes."""
+
+    def __init__(self):
+        self.template_calls = 0
+        self.encode_calls = 0
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.template_calls += 1
+        return "rendered:" + " ".join(m["content"] for m in messages)
+
+    def encode(self, text, add_special_tokens=True):
+        self.encode_calls += 1
+        return [7] * len(text.split())
+
+
+class _RecordingEngineCore(FakeStreamingCore):
+    """Async engine core stub that records the prompt passed to add_request."""
+
+    def __init__(self):
+        super().__init__()
+        self.add_request_prompts = []
+
+    async def add_request(self, **kwargs):
+        self.add_request_prompts.append(kwargs["prompt"])
+        return "request-1"
+
+    async def generate(self, **kwargs):
+        self.add_request_prompts.append(kwargs["prompt"])
+        return SimpleNamespace(
+            output_text="done",
+            prompt_tokens=1,
+            completion_tokens=1,
+            finish_reason="stop",
+            tool_calls=None,
+            cached_tokens=0,
+        )
+
+    async def stream_outputs(self, request_id):
+        yield SimpleNamespace(
+            output_text="done",
+            new_text="done",
+            prompt_tokens=1,
+            completion_tokens=1,
+            finished=True,
+            finish_reason="stop",
+            tool_calls=None,
+            cached_tokens=0,
+            generated_at=None,
+            generated_until=None,
+        )
+
+
+class TestPreflightWorkReuse:
+    """preflight_chat's template render + encode are reused by the real
+    request instead of being recomputed (and re-encoded by the scheduler)."""
+
+    def _make_engine(self):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._tokenizer = _RecordingTokenizer()
+        core = _RecordingEngineCore()
+        # preflight traverses engine._engine.engine.scheduler
+        scheduler = MagicMock()
+        scheduler.preflight_eviction_request.return_value = None
+        core.engine = SimpleNamespace(scheduler=scheduler)
+        engine._engine = core
+        return engine, core
+
+    @pytest.mark.asyncio
+    async def test_stream_chat_reuses_preflight_render_and_encode(self):
+        engine, core = self._make_engine()
+        messages = [{"role": "user", "content": "hello there world"}]
+
+        await engine.preflight_chat(messages, request_id="r1")
+        assert engine._tokenizer.template_calls == 1
+        assert engine._tokenizer.encode_calls == 1
+
+        async for _ in engine.stream_chat(messages=messages, max_tokens=4):
+            pass
+
+        # No second render, no second encode.
+        assert engine._tokenizer.template_calls == 1
+        assert engine._tokenizer.encode_calls == 1
+        # The scheduler receives pre-encoded token ids, not the prompt string.
+        # ("rendered:hello there world" -> 3 whitespace-split tokens)
+        assert core.add_request_prompts == [[7, 7, 7]]
+        # Memos are consumed.
+        assert len(engine._prepared_chat_cache()) == 0
+        assert len(engine._encoded_prompt_cache()) == 0
+
+    @pytest.mark.asyncio
+    async def test_chat_without_preflight_renders_normally(self):
+        engine, core = self._make_engine()
+        messages = [{"role": "user", "content": "hi there"}]
+
+        async for _ in engine.stream_chat(messages=messages, max_tokens=4):
+            pass
+
+        assert engine._tokenizer.template_calls == 1
+        # No memoized encode: the prompt string goes through so the
+        # scheduler tokenizes on the MLX executor thread as before.
+        assert core.add_request_prompts == ["rendered:hi there"]
+
+    @pytest.mark.asyncio
+    async def test_recall_misses_when_template_inputs_differ(self):
+        engine, core = self._make_engine()
+        messages = [{"role": "user", "content": "hello"}]
+
+        await engine.preflight_chat(messages, request_id="r1")
+        assert engine._tokenizer.template_calls == 1
+
+        # Different chat_template_kwargs -> memo must not be reused.
+        async for _ in engine.stream_chat(
+            messages=messages,
+            max_tokens=4,
+            chat_template_kwargs={"enable_thinking": True},
+        ):
+            pass
+
+        assert engine._tokenizer.template_calls == 2
+
+    @pytest.mark.asyncio
+    async def test_recall_misses_for_different_messages_object(self):
+        engine, core = self._make_engine()
+        messages = [{"role": "user", "content": "hello"}]
+
+        await engine.preflight_chat(messages, request_id="r1")
+        other = [{"role": "user", "content": "hello"}]
+
+        async for _ in engine.stream_chat(messages=other, max_tokens=4):
+            pass
+
+        assert engine._tokenizer.template_calls == 2
+
+    @pytest.mark.asyncio
+    async def test_preflight_completion_encode_reused_by_generate(self):
+        engine, core = self._make_engine()
+
+        await engine.preflight_completion(prompt="one two three")
+        assert engine._tokenizer.encode_calls == 1
+
+        await engine.generate(prompt="one two three", max_tokens=4)
+
+        assert engine._tokenizer.encode_calls == 1
+        assert core.add_request_prompts == [[7, 7, 7]]
+
+    def test_peek_does_not_consume_entry(self):
+        engine, _ = self._make_engine()
+        messages = [{"role": "user", "content": "hello"}]
+        engine._remember_prepared_chat(messages, None, None, None, "rendered")
+
+        assert engine._peek_prepared_chat(messages, None, None, None) == "rendered"
+        assert engine._peek_prepared_chat(messages, None, None, None) == "rendered"
+        assert engine._recall_prepared_chat(messages, None, None, None) == "rendered"
+        assert engine._recall_prepared_chat(messages, None, None, None) is None
+
+    def test_prepared_cache_is_bounded(self):
+        engine, _ = self._make_engine()
+        kept = []
+        for i in range(engine._PREPARED_PROMPT_CACHE_MAX + 4):
+            messages = [{"role": "user", "content": f"m{i}"}]
+            kept.append(messages)  # keep alive so ids stay distinct
+            engine._remember_prepared_chat(messages, None, None, None, f"p{i}")
+
+        assert (
+            len(engine._prepared_chat_cache()) == engine._PREPARED_PROMPT_CACHE_MAX
+        )
+        # Oldest entries evicted, newest survive.
+        assert engine._peek_prepared_chat(kept[0], None, None, None) is None
+        assert engine._peek_prepared_chat(kept[-1], None, None, None) == (
+            f"p{len(kept) - 1}"
+        )
