@@ -4215,10 +4215,19 @@ def _render_chat_prompt_for_thinking_detection(
     if tokenizer is None:
         return "", None
 
-    template_messages = _copy_chat_template_messages(messages)
     tools = kwargs.get("tools")
     chat_template_kwargs = kwargs.get("chat_template_kwargs")
     is_partial = kwargs.get("is_partial")
+
+    # Reuse the prompt rendered by preflight_chat instead of copying the
+    # messages and rendering the template a third time for this request.
+    peek_prepared = getattr(engine, "_peek_prepared_chat", None)
+    if callable(peek_prepared):
+        prepared = peek_prepared(messages, tools, chat_template_kwargs, is_partial)
+        if isinstance(prepared, str):
+            return prepared, None
+
+    template_messages = _copy_chat_template_messages(messages)
     engine_renderer = getattr(engine, "_apply_chat_template", None)
 
     if is_partial is not None:

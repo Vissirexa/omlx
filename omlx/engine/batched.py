@@ -8,6 +8,7 @@ for better throughput when serving multiple concurrent requests.
 
 import copy
 import logging
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -77,6 +78,16 @@ class BatchedEngine(BaseEngine):
         self._loaded = False
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+
+        # Preflight → request work reuse (#F1 in docs/perf-analysis).
+        # preflight_chat/preflight_completion render the chat template and
+        # encode the exact prompt that chat/stream_chat re-derives moments
+        # later (and the scheduler encodes a second time in add_request).
+        # For 100k-token contexts that duplicate jinja render + BPE encode
+        # adds hundreds of ms of TTFT per turn. Both memos are only touched
+        # from the event-loop thread and are bounded FIFO.
+        self._prepared_chat_prompts: OrderedDict[int, tuple] = OrderedDict()
+        self._encoded_prompts: OrderedDict[str, list[int]] = OrderedDict()
 
     async def _preflight_or_raise_with_eviction(
         self,
@@ -507,6 +518,8 @@ class BatchedEngine(BaseEngine):
             ),
             false_attrs=("_grammar_compiler_init_attempted",),
         )
+        self._prepared_chat_cache().clear()
+        self._encoded_prompt_cache().clear()
         self._loaded = False
         logger.info("BatchedEngine stopped")
 
@@ -571,6 +584,117 @@ class BatchedEngine(BaseEngine):
         else:
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
             return prompt + "\nassistant:"
+
+    # Bound for both preflight-reuse memos. Sized for the handful of requests
+    # that can be between preflight and add_request concurrently; entries are
+    # consumed on use, the cap only bounds abandoned preflights (e.g. a lease
+    # abort between the two calls).
+    _PREPARED_PROMPT_CACHE_MAX = 8
+
+    def _prepared_chat_cache(self) -> OrderedDict:
+        """Lazy accessor — tests build engines via __new__ without __init__."""
+        cache = getattr(self, "_prepared_chat_prompts", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._prepared_chat_prompts = cache
+        return cache
+
+    def _encoded_prompt_cache(self) -> OrderedDict:
+        """Lazy accessor — tests build engines via __new__ without __init__."""
+        cache = getattr(self, "_encoded_prompts", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._encoded_prompts = cache
+        return cache
+
+    def _remember_prepared_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        is_partial: bool | None,
+        prompt: str,
+    ) -> None:
+        """Memoize a rendered chat template keyed by the messages object.
+
+        The server routes pass the same ``messages`` list to preflight_chat
+        and then to chat/stream_chat, so identity of that object (anchored by
+        the strong reference stored here, which makes id() reuse impossible)
+        plus equality of the remaining template inputs is a sound cache key.
+        """
+        cache = self._prepared_chat_cache()
+        key = id(messages)
+        cache.pop(key, None)
+        cache[key] = (messages, tools, chat_template_kwargs, is_partial, prompt)
+        while len(cache) > self._PREPARED_PROMPT_CACHE_MAX:
+            cache.popitem(last=False)
+
+    def _recall_prepared_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        is_partial: bool | None,
+    ) -> str | None:
+        """Return (and consume) the preflight-rendered prompt for ``messages``.
+
+        Returns None unless the exact same messages object was preflighted
+        with equal template inputs — callers then fall back to rendering.
+        """
+        prompt = self._peek_prepared_chat(
+            messages, tools, chat_template_kwargs, is_partial
+        )
+        if prompt is not None:
+            self._prepared_chat_cache().pop(id(messages), None)
+        return prompt
+
+    def _peek_prepared_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        is_partial: bool | None,
+    ) -> str | None:
+        """Non-consuming variant of _recall_prepared_chat.
+
+        Used by the server's thinking-state detection, which needs the
+        rendered prompt before stream_chat consumes the memo entry.
+        """
+        entry = self._prepared_chat_cache().get(id(messages))
+        if entry is None:
+            return None
+        c_messages, c_tools, c_ct_kwargs, c_partial, prompt = entry
+        if c_messages is not messages:
+            return None
+        if c_tools != tools or c_ct_kwargs != chat_template_kwargs:
+            return None
+        if c_partial != is_partial:
+            return None
+        return prompt
+
+    def _encode_prompt_memoized(self, prompt: str) -> list[int]:
+        """Encode ``prompt`` and memoize the ids for reuse by add_request.
+
+        Only called from paths that already encode inline today (preflight,
+        SpecPrefill sizing), so it never moves new work onto the event loop.
+        """
+        cache = self._encoded_prompt_cache()
+        cached = cache.get(prompt)
+        if cached is not None:
+            return cached
+        token_ids = list(self._tokenizer.encode(prompt))
+        cache[prompt] = token_ids
+        while len(cache) > self._PREPARED_PROMPT_CACHE_MAX:
+            cache.popitem(last=False)
+        return token_ids
+
+    def _pop_encoded_prompt(self, prompt: Any) -> list[int] | None:
+        """Lookup-only consume of a memoized encode (never encodes on a miss,
+        so tokenization of un-preflighted prompts stays on the MLX executor
+        thread inside scheduler.add_request as before)."""
+        if isinstance(prompt, str):
+            return self._encoded_prompt_cache().pop(prompt, None)
+        return None
 
     def count_chat_tokens(
         self,
@@ -654,8 +778,11 @@ class BatchedEngine(BaseEngine):
             seed=kwargs.get("seed", None),
         )
 
+        # Reuse the preflight tokenization when available so the scheduler
+        # does not re-encode the full prompt in add_request.
+        encoded_prompt = self._pop_encoded_prompt(prompt)
         output = await self._engine.generate(
-            prompt=prompt,
+            prompt=encoded_prompt if encoded_prompt is not None else prompt,
             sampling_params=sampling_params,
         )
 
@@ -741,8 +868,11 @@ class BatchedEngine(BaseEngine):
             )
 
         engine = self._engine
+        # Reuse the preflight tokenization when available so the scheduler
+        # does not re-encode the full prompt in add_request.
+        encoded_prompt = self._pop_encoded_prompt(prompt)
         request_id = await engine.add_request(
-            prompt=prompt,
+            prompt=encoded_prompt if encoded_prompt is not None else prompt,
             sampling_params=sampling_params,
             **specprefill_kwargs,
         )
@@ -822,21 +952,26 @@ class BatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
 
-        # Preprocess messages for Harmony (gpt-oss) models
-        messages = self._preprocess_messages(messages)
-
-        # Convert tools for template
-        template_tools = convert_tools_for_template(tools) if tools else None
-
-        # Apply chat template
+        # Reuse the preflight-rendered template when this exact request was
+        # just preflighted (see _remember_prepared_chat).
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
-        prompt = self._apply_chat_template(
-            messages,
-            template_tools,
-            chat_template_kwargs=ct_kwargs,
-            is_partial=partial,
-        )
+        prompt = self._recall_prepared_chat(messages, tools, ct_kwargs, partial)
+
+        if prompt is None:
+            # Preprocess messages for Harmony (gpt-oss) models
+            messages = self._preprocess_messages(messages)
+
+            # Convert tools for template
+            template_tools = convert_tools_for_template(tools) if tools else None
+
+            # Apply chat template
+            prompt = self._apply_chat_template(
+                messages,
+                template_tools,
+                chat_template_kwargs=ct_kwargs,
+                is_partial=partial,
+            )
 
         return await self.generate(
             prompt=prompt,
@@ -873,6 +1008,7 @@ class BatchedEngine(BaseEngine):
         """
         if not self._loaded:
             await self.start()
+        original_messages = messages
         messages = self._preprocess_messages(messages)
         template_tools = convert_tools_for_template(tools) if tools else None
         ct_kwargs = kwargs.get("chat_template_kwargs")
@@ -883,6 +1019,12 @@ class BatchedEngine(BaseEngine):
             chat_template_kwargs=ct_kwargs,
             is_partial=partial,
         )
+        # Memoize the rendered template so the immediately-following
+        # chat/stream_chat call (same messages object, same template inputs)
+        # does not render it a second time.
+        self._remember_prepared_chat(
+            original_messages, tools, ct_kwargs, partial, prompt
+        )
         # Tokenizer errors (UnicodeDecodeError, HF Rust "Already borrowed",
         # malformed input) are normally surfaced by the real chat path's
         # add_request → tokenize call as a 500 — there's no path-specific
@@ -892,7 +1034,7 @@ class BatchedEngine(BaseEngine):
         # through the existing handler chain so the response shape stays
         # consistent.
         try:
-            num_tokens = len(self._tokenizer.encode(prompt))
+            num_tokens = len(self._encode_prompt_memoized(prompt))
         except Exception as e:
             logger.warning(
                 "BatchedEngine.preflight_chat: tokenizer.encode raised %s; "
@@ -922,7 +1064,7 @@ class BatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
         try:
-            num_tokens = len(self._tokenizer.encode(prompt))
+            num_tokens = len(self._encode_prompt_memoized(prompt))
         except Exception as e:
             logger.warning(
                 "BatchedEngine.preflight_completion: tokenizer.encode raised "
@@ -973,21 +1115,28 @@ class BatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
 
-        # Preprocess messages for Harmony (gpt-oss) models
+        # Reuse the preflight-rendered template when this exact request was
+        # just preflighted (see _remember_prepared_chat).
+        ct_kwargs = kwargs.pop("chat_template_kwargs", None)
+        partial = kwargs.pop("is_partial", None)
+        prompt = self._recall_prepared_chat(messages, tools, ct_kwargs, partial)
+
+        # Preprocess messages for Harmony (gpt-oss) models. Runs on both the
+        # hit and miss paths (cheap) so the SpecPrefill sizing below always
+        # sees the preprocessed view; only the template render is skipped.
         messages = self._preprocess_messages(messages)
 
         # Convert tools for template
         template_tools = convert_tools_for_template(tools) if tools else None
 
-        # Apply chat template
-        ct_kwargs = kwargs.pop("chat_template_kwargs", None)
-        partial = kwargs.pop("is_partial", None)
-        prompt = self._apply_chat_template(
-            messages,
-            template_tools,
-            chat_template_kwargs=ct_kwargs,
-            is_partial=partial,
-        )
+        if prompt is None:
+            # Apply chat template
+            prompt = self._apply_chat_template(
+                messages,
+                template_tools,
+                chat_template_kwargs=ct_kwargs,
+                is_partial=partial,
+            )
 
         # SpecPrefill: compute system prompt token count for protection.
         # Can't template system-only messages (most templates require user),
@@ -1006,7 +1155,7 @@ class BatchedEngine(BaseEngine):
                     non_system_prompt = self._apply_chat_template(
                         non_system, template_tools, chat_template_kwargs=ct_kwargs
                     )
-                    full_tokens = len(self._tokenizer.encode(prompt))
+                    full_tokens = len(self._encode_prompt_memoized(prompt))
                     non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
                     system_end = full_tokens - non_system_tokens
                     if system_end > 0:
