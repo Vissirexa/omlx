@@ -4892,3 +4892,84 @@ class TestTurboQuantAttentionSinkGuard:
 
         assert scheduler._model_uses_attention_sinks() is False
         assert scheduler._turboquant_eligible([KVCache()]) is True
+
+
+class TestProcessBatchResponsesOutputTokenIds:
+    """Cumulative output_token_ids are only materialized on the final output.
+
+    Copying the full list into every per-step RequestOutput is O(n^2) over a
+    generation; no consumer reads the cumulative ids mid-stream.
+    """
+
+    def _make_running_request(self, scheduler, uid: int = 7) -> Request:
+        request = Request(
+            request_id="cumulative-ids-req",
+            prompt="prompt",
+            sampling_params=SamplingParams(max_tokens=16),
+            prompt_token_ids=[1, 2, 3],
+            num_prompt_tokens=3,
+            status=RequestStatus.RUNNING,
+            batch_uid=uid,
+        )
+        scheduler.running[request.request_id] = request
+        scheduler.requests[request.request_id] = request
+        scheduler.uid_to_request_id[uid] = request.request_id
+        scheduler.request_id_to_uid[request.request_id] = uid
+        return request
+
+    def test_mid_stream_outputs_have_empty_cumulative_ids(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        self._make_running_request(scheduler)
+
+        responses = [
+            type("Resp", (), {"uid": 7, "token": 100, "finish_reason": None})(),
+            type("Resp", (), {"uid": 7, "token": 101, "finish_reason": None})(),
+            type("Resp", (), {"uid": 7, "token": 102, "finish_reason": None})(),
+        ]
+        outputs, finished_ids = scheduler._process_batch_responses(responses)
+
+        assert finished_ids == set()
+        assert [o.output_token_ids for o in outputs] == [[], [], []]
+        # Streaming consumers still get the per-step ids.
+        assert [o.new_token_ids for o in outputs] == [[100], [101], [102]]
+        assert [o.completion_tokens for o in outputs] == [1, 2, 3]
+
+    def test_final_output_carries_full_cumulative_ids(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        self._make_running_request(scheduler)
+        scheduler._cleanup_finished = MagicMock()
+
+        responses = [
+            type("Resp", (), {"uid": 7, "token": 100, "finish_reason": None})(),
+            type("Resp", (), {"uid": 7, "token": 101, "finish_reason": None})(),
+            type("Resp", (), {"uid": 7, "token": 102, "finish_reason": "length"})(),
+        ]
+        outputs, finished_ids = scheduler._process_batch_responses(responses)
+
+        assert finished_ids == {"cumulative-ids-req"}
+        assert outputs[-1].finished is True
+        # finish_reason="length" records the final token, so it is included.
+        assert outputs[-1].output_token_ids == [100, 101, 102]
+        assert [o.output_token_ids for o in outputs[:-1]] == [[], []]
+
+    def test_eos_stop_final_output_excludes_stop_token(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        self._make_running_request(scheduler)
+        scheduler._cleanup_finished = MagicMock()
+
+        responses = [
+            type("Resp", (), {"uid": 7, "token": 100, "finish_reason": None})(),
+            type("Resp", (), {"uid": 7, "token": 2, "finish_reason": "stop"})(),
+        ]
+        outputs, finished_ids = scheduler._process_batch_responses(responses)
+
+        assert finished_ids == {"cumulative-ids-req"}
+        assert outputs[-1].finished is True
+        # EOS stop tokens are never recorded; cumulative ids hold prior tokens.
+        assert outputs[-1].output_token_ids == [100]

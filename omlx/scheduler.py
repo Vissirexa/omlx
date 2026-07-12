@@ -8846,11 +8846,17 @@ class Scheduler:
                 if request.num_output_tokens > completion_tokens_before
                 else None
             )
+            # Cumulative token ids are only materialized on the final output:
+            # copying the whole list on every step is O(n^2) over a generation
+            # and no consumer reads them mid-stream (the API layer streams from
+            # new_token_ids/new_text).
             output = RequestOutput(
                 request_id=request_id,
                 new_token_ids=[response.token] if not is_stop else [],
                 new_text=new_text,
-                output_token_ids=list(request.output_token_ids),
+                output_token_ids=(
+                    list(request.output_token_ids) if is_finished else []
+                ),
                 prompt_tokens=request.num_prompt_tokens,
                 completion_tokens=request.num_output_tokens,
                 generated_at=output_generated_at,
